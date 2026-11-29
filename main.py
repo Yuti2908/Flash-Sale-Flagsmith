@@ -27,6 +27,7 @@ except ImportError:
 
 # Set these in your terminal before starting uvicorn (see README).
 FLAGSMITH_KEY = os.getenv("FLAGSMITH_KEY", "YOUR_SERVER_KEY")
+EXPERIMENT_FLAG = os.getenv("EXPERIMENT_FLAG", "add_to_cart_cta")
 ADMIN_USER = os.getenv("ADMIN_USER", "admin")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "change-me")
 
@@ -40,8 +41,16 @@ FAIL_OPEN = {"checkout_enabled", "pay_upi", "pay_card"}
 
 flagsmith = Flagsmith(
     environment_key=FLAGSMITH_KEY,
+    enable_events=True,
     default_flag_handler=lambda name: DefaultFlag(enabled=name in FAIL_OPEN, value=None),
 )
+
+# Local-only diagnostic tally. Flagsmith remains the source of truth for experiment analysis.
+experiment_lock = threading.Lock()
+experiment_seen = set()
+experiment_converted = set()
+experiment_assignments = {}
+experiment_counts = {"control": {"visitors": 0, "add_to_cart": 0}, "ships_today": {"visitors": 0, "add_to_cart": 0}}
 
 # Startup self-check: shows whether the key arrived and whether Flagsmith accepted it.
 _k = FLAGSMITH_KEY
@@ -93,22 +102,64 @@ def evaluate(region, tier):
 
 
 @app.get("/api/products")
-def products(region: str = "IN", tier: str = "regular"):
+def products(region: str = "IN", tier: str = "regular", visitor: str = ""):
     region = region if region in RATE else "IN"
     tier = tier if tier in ("regular", "gold") else "regular"
     s = evaluate(region, tier)
+
+    # Evaluate the experiment for a stable anonymous visitor. get_experiment_flag
+    # records a Flagsmith exposure when the visitor is enrolled in a running experiment.
+    variant = "control"
+    if re.fullmatch(r"[A-Za-z0-9-]{8,64}", visitor or ""):
+        try:
+            experiment_flag = flagsmith.get_experiment_flag(EXPERIMENT_FLAG, identifier=visitor)
+            candidate = str(getattr(experiment_flag, "value", "") or "")
+            if candidate in ("control", "ships_today"):
+                variant = candidate
+            with experiment_lock:
+                if visitor not in experiment_seen:
+                    experiment_seen.add(visitor)
+                    experiment_assignments[visitor] = variant
+                    experiment_counts[variant]["visitors"] += 1
+        except Exception as e:  # noqa: BLE001 - the shop must remain usable if experimentation is unavailable
+            print(f"Experiment flag unavailable ({e}); serving control.")
     rate = RATE[region]
     factor = 1 - s["discount"] / 100
     return {
         **s,
         "region": region,
         "tier": tier,
+        "experiment": {"flag": EXPERIMENT_FLAG, "variant": variant, "cta": "Add to cart · Ships today" if variant == "ships_today" else "Add to cart"},
         "shipping": 0 if s["free_shipping"] else round(SHIPPING_INR * rate, 2),
         "products": [
             {**p, "original": round(p["price"] * rate, 2), "price": round(p["price"] * rate * factor, 2)}
             for p in load_products()
         ],
     }
+
+
+class ExperimentEvent(BaseModel):
+    visitor: str
+    event: str
+
+
+@app.post("/api/experiment/event")
+def experiment_event(body: ExperimentEvent):
+    if not re.fullmatch(r"[A-Za-z0-9-]{8,64}", body.visitor or ""):
+        raise HTTPException(400, "Bad visitor id.")
+    if body.event not in ("add_to_cart", "purchase"):
+        raise HTTPException(400, "Unknown experiment event.")
+    try:
+        flagsmith.track_event(body.event, identifier=body.visitor)
+    except Exception as e:  # noqa: BLE001
+        print(f"Could not send experiment event {body.event}: {e}")
+    if body.event == "add_to_cart":
+        with experiment_lock:
+            if body.visitor not in experiment_converted:
+                experiment_converted.add(body.visitor)
+                variant = experiment_assignments.get(body.visitor, "control")
+                experiment_counts[variant]["add_to_cart"] += 1
+    return {"ok": True}
 
 
 # ---------- Saved carts (carts.json, one entry per browser) ----------
@@ -171,6 +222,7 @@ class Order(BaseModel):
     method: str
     region: str = "IN"
     tier: str = "regular"
+    visitor: str = ""
 
 
 @app.post("/api/checkout")
@@ -186,11 +238,13 @@ def checkout(order: Order):
     subtotal = sum(prices[i.id] * i.qty for i in order.items if i.id in prices and i.qty > 0)
     if subtotal <= 0:
         raise HTTPException(400, "Your cart is empty.")
-    return {
-        "ok": True,
-        "order_id": "TM-" + secrets.token_hex(3).upper(),
-        "total": round(subtotal + data["shipping"], 2),
-    }
+    order_id = "TM-" + secrets.token_hex(3).upper()
+    if re.fullmatch(r"[A-Za-z0-9-]{8,64}", order.visitor or ""):
+        try:
+            flagsmith.track_event("purchase", identifier=order.visitor, value=round(subtotal + data["shipping"], 2))
+        except Exception as e:  # noqa: BLE001
+            print(f"Could not send purchase event: {e}")
+    return {"ok": True, "order_id": order_id, "total": round(subtotal + data["shipping"], 2)}
 
 
 # ---------- Admin only ----------
@@ -217,6 +271,21 @@ def require_admin(authorization: str = Header(default="")):
     token = authorization.removeprefix("Bearer ").strip()
     if sessions.get(token, 0) < time.time():
         raise HTTPException(401, "Sign in required.")
+
+
+@app.get("/api/admin/experiment", dependencies=[Depends(require_admin)])
+def experiment_summary():
+    with experiment_lock:
+        rows = []
+        for variant, label in (("control", "Add to cart"), ("ships_today", "Add to cart · Ships today")):
+            values = dict(experiment_counts[variant])
+            values["variant"] = variant
+            values["label"] = label
+            values["rate"] = values["add_to_cart"] / values["visitors"] if values["visitors"] else 0
+            rows.append(values)
+    control, treatment = rows
+    lift = ((treatment["rate"] - control["rate"]) / control["rate"]) if control["rate"] else None
+    return {"flag": EXPERIMENT_FLAG, "rows": rows, "relative_lift": lift, "source": "process-local diagnostic tally; use Flagsmith Experiments for authoritative results"}
 
 
 def flag_matrix():

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import Copilot from "./Copilot";
+import Experiment from "./Experiment";
 
 const API = "http://127.0.0.1:8000";
 
@@ -130,6 +131,7 @@ export default function Admin() {
         </div>
       )}
 
+      <Experiment token={token} onExpired={() => signOut("Your session expired. Please sign in again.")} />
       <Copilot token={token} onExpired={() => signOut("Your session expired. Please sign in again.")} />
     </div>
   );

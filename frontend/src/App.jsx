@@ -12,6 +12,15 @@ const readSetting = (key, fallback, allowed) => {
   const v = localStorage.getItem(key);
   return allowed.includes(v) ? v : fallback;
 };
+const VISITOR_ID = (() => {
+  let id = localStorage.getItem("experimentVisitorId");
+  if (!id) {
+    id = crypto.randomUUID();
+    localStorage.setItem("experimentVisitorId", id);
+  }
+  return id;
+})();
+
 const CART_ID = (() => {
   let id = localStorage.getItem("cartId");
   if (!id) {
@@ -79,7 +88,7 @@ function Shop() {
     let cancelled = false;
     async function load() {
       try {
-        const res = await fetch(`${API}/api/products?region=${region}&tier=${tier}`);
+        const res = await fetch(`${API}/api/products?region=${region}&tier=${tier}&visitor=${encodeURIComponent(VISITOR_ID)}`);
         const json = await res.json();
         if (!res.ok || !Array.isArray(json.products)) throw new Error("bad response");
         if (!cancelled) {
@@ -144,6 +153,11 @@ function Shop() {
 
   const add = (p) => {
     setCart((c) => ({ ...c, [p.id]: (c[p.id] || 0) + 1 }));
+    fetch(`${API}/api/experiment/event`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ visitor: VISITOR_ID, event: "add_to_cart" }),
+    }).catch(() => {});
     setToast(`${p.name} added to cart`);
   };
   const change = (id, d) =>
@@ -206,6 +220,7 @@ function Shop() {
           method: chosen.id,
           region,
           tier,
+          visitor: VISITOR_ID,
         }),
       });
       const json = await res.json();
@@ -292,7 +307,7 @@ function Shop() {
                   <strong>{money(p.price)}</strong>
                   {data.sale && <s>{money(p.original)}</s>}
                 </div>
-                <button className="add" onClick={() => add(p)}>Add to cart</button>
+                <button className="add" onClick={() => add(p)}>{data.experiment?.cta || "Add to cart"}</button>
               </div>
             </article>
           ))}
