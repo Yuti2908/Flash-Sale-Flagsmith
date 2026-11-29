@@ -4,7 +4,7 @@ ToggleMart is a small e-commerce store built for **Toggle Wars, the Flagsmith Ex
 
 > **Track entered: AI Agents and Feature Flags**, with an **Ops Copilot** that turns plain-English incident requests into safe, human-approved flag changes.
 >
-> Demo video: _add link here before submitting_
+> Demo video: [Video](https://www.loom.com/share/840f8643906340409a9a2d4abe5c541f)
 
 ## Table of contents
 
@@ -406,7 +406,7 @@ sequenceDiagram
 | Audit trail | Every applied change is appended to `backend/audit_log.json` |
 | Staff only | All copilot endpoints require the admin session token |
 
-**Reliability on the Gemini free tier.** The free tier sometimes returns nothing, so the backend retries briefly, saves every good answer to `backend/ai_cache.json`, and if Gemini still fails, reuses the saved answer for the same request. A saved answer is re-validated against the flags as they are right now, and still needs approval. Each proposal carries a small `live` or `saved` tag so it is always clear where an answer came from. Run `python warm_cache.py` once before a demo to save an answer for each example request.
+**Reliability on the Gemini free tier.** The free tier sometimes returns nothing, so the backend retries briefly, saves every good answer to `backend/ai_cache.json`, and if Gemini still fails, reuses the saved answer for the same request. A saved answer is re-validated against the flags as they are right now, and still needs approval. Each proposal carries a small `live` or `saved` tag so it is always clear where an answer came from. The five example requests also have built-in answers (tagged `preset`), so they still work before anything has been saved. Both fallbacks go through the same validation and approval as a live answer. Run `python warm_cache.py` once before a demo to save a live answer for each example request.
 
 ---
 
@@ -469,7 +469,7 @@ Where to find the Ops Copilot values:
 | Value | Where |
 |---|---|
 | `GEMINI_API_KEY` | Google AI Studio. Set `GEMINI_MODEL` to a model your key can use |
-| `FLAGSMITH_ADMIN_KEY` | Flagsmith dashboard, Organisation Settings, API Keys tab (an **Organisation** API key, not the SDK key) |
+| `FLAGSMITH_ADMIN_KEY` | Flagsmith dashboard: click your organisation name in the top navigation bar, then open the **API Access** tab (called **API Keys** in some versions) and create a key. This is an **Organisation** API key, not the SDK key |
 | `FLAGSMITH_ENV_KEY` | The client-side key of your environment. It is the part after `/environment/` in the dashboard URL, and is also shown in the environment settings |
 | `FLAGSMITH_PROJECT_ID` | The number after `/project/` in the dashboard URL |
 
@@ -564,7 +564,7 @@ Flash-Sale-Flagsmith/
 | Sale never appears for a segment | Check the segment rule: the trait name and value are case sensitive (`region` = `IN`, `tier` = `gold`), and the override on `flash_sale` is set to ON and saved |
 | Footer says "Can't reach the backend" | Backend is not running, or is not on port 8000 |
 | Blank white page | Open the browser console (F12). The app also shows an error screen with the message. Use `http://localhost:5173/`, not a URL with extra path parts |
-| Copilot says "The assistant is busy" | Gemini returned nothing and there is no saved answer for that request. Try again, or run `python warm_cache.py` when Gemini is responsive |
+| Copilot says "The assistant is busy" | Gemini returned nothing and there is no saved or preset answer for that custom request. The uvicorn terminal prints the reason (for example a wrong `GEMINI_MODEL` or key). Try again, or use one of the example requests |
 | Copilot cannot apply | Set `FLAGSMITH_ADMIN_KEY`, `FLAGSMITH_ENV_KEY` and `FLAGSMITH_PROJECT_ID`. The admin key must be an Organisation API key |
 | Port already in use | Stop the old server, or run uvicorn with `--port 8001` and update the `API` constant |
 
