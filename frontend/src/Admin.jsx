@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import Copilot from "./Copilot";
 
 const API = "http://127.0.0.1:8000";
 
@@ -128,6 +129,8 @@ export default function Admin() {
           </table>
         </div>
       )}
+
+      <Copilot token={token} onExpired={() => signOut("Your session expired. Please sign in again.")} />
     </div>
   );
 }

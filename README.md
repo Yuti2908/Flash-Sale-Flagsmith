@@ -2,6 +2,8 @@
 
 ToggleMart is a small e-commerce store built for **Toggle Wars, the Flagsmith Experimentation Hackathon** (WeMakeDevs). It shows how feature flags change a real shopping experience **while the app is running**, with no redeploy: who sees a flash sale, how big the discount is, who gets free shipping, and which payment methods or checkout itself can be paused instantly.
 
+> **Track entered: AI Agents and Feature Flags**, with an **Ops Copilot** that turns plain-English incident requests into safe, human-approved flag changes.
+>
 > Demo video: _add link here before submitting_
 
 ## Table of contents
@@ -13,11 +15,12 @@ ToggleMart is a small e-commerce store built for **Toggle Wars, the Flagsmith Ex
 5. [System design](#system-design)
 6. [Flagsmith cases and how the system reacts](#flagsmith-cases-and-how-the-system-reacts)
 7. [Demo scenarios](#demo-scenarios)
-8. [Setup](#setup)
-9. [API reference](#api-reference)
-10. [Design decisions and limits](#design-decisions-and-limits)
-11. [Troubleshooting](#troubleshooting)
-12. [Future work](#future-work)
+8. [Ops Copilot (AI agent)](#ops-copilot-ai-agent)
+9. [Setup](#setup)
+10. [API reference](#api-reference)
+11. [Design decisions and limits](#design-decisions-and-limits)
+12. [Troubleshooting](#troubleshooting)
+13. [Future work](#future-work)
 
 ---
 
@@ -42,6 +45,7 @@ Payment is **simulated**. No real money moves and card or UPI details never leav
 |---|---|---|
 | Feature flags | **Flagsmith** (cloud) with the **Python server-side SDK** | Identities, traits, segments, segment overrides and remote config values |
 | Backend | **Python, FastAPI, Uvicorn** | Small, fast API. Evaluates flags server-side so the Flagsmith key never reaches the browser |
+| AI agent | **Google Gemini API** (free tier), called from the backend | Turns a plain-English request into a structured flag-change proposal |
 | Frontend | **React 18 with Vite** | Storefront, cart drawer, payment screen and admin inspector |
 | Storage | **JSON files** (`products.json`, `carts.json`) | Zero setup for a demo. Swap for a database later |
 | Config | **Environment variables / `.env`** | Keeps secrets out of the repo |
@@ -60,6 +64,7 @@ Payment is **simulated**. No real money moves and card or UPI details never leav
 | **Boolean flags as kill switches** | `checkout_enabled`, `pay_upi`, `pay_card` |
 | **Default flag handler** | If Flagsmith is unreachable the backend fails open for checkout and payments, and keeps promotions off |
 | **Server-side evaluation** | The backend reads flags per request and computes prices itself |
+| **Admin (management) API** | The Ops Copilot writes approved changes to the environment default of a flag and reads the resulting state back |
 | **Reading flags for tooling** | The admin inspector evaluates four shopper types plus a no-trait baseline and diffs them |
 
 ---
@@ -346,6 +351,65 @@ Test payment inputs: card `4242 4242 4242 4242` with any future expiry and any C
 
 ---
 
+## Ops Copilot (AI agent)
+
+**Problem it solves.** When something breaks during a sale, staff lose minutes in the Flagsmith dashboard working out which flag to change, for which environment, and what else it affects. The Ops Copilot shortens that to one sentence and one click, with a person still in control.
+
+**How it works.** In the staff area (`/#/admin`, after signing in) type a request such as:
+
+- "UPI payments are failing for India, contain it"
+- "Make the sale 30% off"
+- "Checkout is throwing errors, pause orders"
+- "Start the flash sale for everyone"
+
+The copilot reads the current flag state (including what each shopper type sees), asks Gemini for the smallest safe change, and shows a proposal with the flag, its current value, the proposed value and a risk level. **Nothing changes until you press Approve.** On approval the backend applies the change through the Flagsmith Admin API, reads the resulting state back from Flagsmith, and writes an audit entry. The shop then reflects the change within a few seconds.
+
+```mermaid
+sequenceDiagram
+    actor St as Staff
+    participant UI as Admin page
+    participant B as FastAPI
+    participant G as Gemini
+    participant F as Flagsmith
+    St->>UI: types a request
+    UI->>B: POST /api/admin/copilot/propose
+    B->>F: read flag state for 4 shopper types
+    B->>G: request plus current state
+    alt Gemini answers
+        G-->>B: proposed change as JSON
+        B->>B: save the answer in the cache
+    else Gemini is busy or the answer is invalid
+        B->>B: use the saved answer for this request
+    end
+    B->>B: validate, allow-list, clamp values, compute risk
+    B-->>UI: proposal with before and after
+    St->>UI: Approve
+    UI->>B: POST /api/admin/copilot/apply
+    B->>F: confirm flags are unchanged since the proposal
+    B->>F: Admin API PATCH of the environment default
+    F-->>B: state now held by Flagsmith
+    B-->>UI: receipt, also written to audit_log.json
+    Note over UI,F: the shop picks the change up on its next poll
+```
+
+**Safety rules enforced in code** (the model only suggests, the server decides):
+
+| Rule | How |
+|---|---|
+| Only six allow-listed flags can change | Anything else in the model's answer is dropped |
+| Only environment defaults change | Segment rules and overrides are never touched. If a request needs that (for example ending the sale for India), the copilot says a person must do it in the dashboard |
+| Values are bounded | `discount_percent` is clamped to 0 to 90 |
+| Risk is computed by the server | Turning off checkout is high, turning off a payment method or starting a sale is medium |
+| Human approval required | The browser only sends a proposal ID. The server applies the proposal it stored, never data sent by the browser |
+| No stale approvals | If the flags changed after the proposal was made, applying is refused |
+| One use only, short life | A proposal can be applied once and expires after 15 minutes |
+| Audit trail | Every applied change is appended to `backend/audit_log.json` |
+| Staff only | All copilot endpoints require the admin session token |
+
+**Reliability on the Gemini free tier.** The free tier sometimes returns nothing, so the backend retries briefly, saves every good answer to `backend/ai_cache.json`, and if Gemini still fails, reuses the saved answer for the same request. A saved answer is re-validated against the flags as they are right now, and still needs approval. Each proposal carries a small `live` or `saved` tag so it is always clear where an answer came from. Run `python warm_cache.py` once before a demo to save an answer for each example request.
+
+---
+
 ## Setup
 
 ### Prerequisites
@@ -390,7 +454,26 @@ cp .env.example .env
 FLAGSMITH_KEY=your_server_side_environment_key
 ADMIN_USER=admin
 ADMIN_PASSWORD=pick-a-strong-password
+
+# Ops Copilot
+GEMINI_API_KEY=your_gemini_api_key
+GEMINI_MODEL=gemini-2.5-flash
+# Only needed to APPLY approved changes (proposals work without them):
+FLAGSMITH_ADMIN_KEY=your_organisation_api_key
+FLAGSMITH_ENV_KEY=your_environment_client_side_key
+FLAGSMITH_PROJECT_ID=your_project_number
 ```
+
+Where to find the Ops Copilot values:
+
+| Value | Where |
+|---|---|
+| `GEMINI_API_KEY` | Google AI Studio. Set `GEMINI_MODEL` to a model your key can use |
+| `FLAGSMITH_ADMIN_KEY` | Flagsmith dashboard, Organisation Settings, API Keys tab (an **Organisation** API key, not the SDK key) |
+| `FLAGSMITH_ENV_KEY` | The client-side key of your environment. It is the part after `/environment/` in the dashboard URL, and is also shown in the environment settings |
+| `FLAGSMITH_PROJECT_ID` | The number after `/project/` in the dashboard URL |
+
+The Flagsmith write endpoint used is marked experimental in Flagsmith's docs and does not work on environments that require change requests.
 
 Start the server:
 
@@ -422,14 +505,19 @@ The frontend calls the backend at `http://127.0.0.1:8000`. If you change the bac
 Flash-Sale-Flagsmith/
 ├── backend/
 │   ├── main.py              API, flag evaluation, carts, checkout, admin
+│   ├── copilot.py           Ops Copilot: Gemini proposals, validation, approval, Admin API apply
+│   ├── warm_cache.py        saves an answer for each example request
 │   ├── products.json        product catalogue (edit freely)
 │   ├── requirements.txt
 │   ├── .env.example         copy to .env
-│   └── carts.json           created at runtime, git-ignored
+│   ├── carts.json           created at runtime, git-ignored
+│   ├── ai_cache.json        saved Gemini answers, git-ignored
+│   └── audit_log.json       applied copilot changes, git-ignored
 ├── frontend/
 │   └── src/
 │       ├── App.jsx          shop, cart drawer, payment screen, router
 │       ├── Admin.jsx        staff sign-in and flag inspector
+│       ├── Copilot.jsx      Ops Copilot panel
 │       └── App.css
 └── README.md
 ```
@@ -446,6 +534,9 @@ Flash-Sale-Flagsmith/
 | POST | `/api/checkout` | none | Re-checks the kill switches, recomputes the total, returns an order ID |
 | POST | `/api/admin/login` | credentials | Returns a one-hour session token |
 | GET | `/api/admin/inspector` | Bearer token | Flag matrix for the four shopper types |
+| GET | `/api/admin/copilot/examples` | Bearer token | Example requests and whether applying is configured |
+| POST | `/api/admin/copilot/propose` | Bearer token | Ask Gemini for a validated change proposal |
+| POST | `/api/admin/copilot/apply` | Bearer token | Apply a stored proposal through the Flagsmith Admin API |
 
 ---
 
@@ -456,6 +547,7 @@ Flash-Sale-Flagsmith/
 - **Enforced twice.** The UI reacts to flags for a good experience, and `/api/checkout` re-checks them for safety.
 - **Fail open for checkout, fail closed for promotions.** If Flagsmith is unreachable, customers can still buy at full price, and nobody gets an accidental discount.
 - **Only IDs and quantities are saved in carts.** Prices are recomputed from current flags.
+- **The model proposes, the server disposes.** Gemini only suggests a change. Validation, allow-listing, risk scoring, approval and the write itself all happen in code the model cannot influence.
 - **Payment is a simulation.** No gateway is called and no card or UPI data is sent to or stored by the backend.
 - **Admin auth is demo-grade.** One shared login, in-memory sessions, no HTTPS, and CORS is open (`*`) for local development. Use proper authentication and restrict origins before any real deployment.
 - **JSON files are not a database.** Fine for a demo, not for concurrent production use.
@@ -472,6 +564,8 @@ Flash-Sale-Flagsmith/
 | Sale never appears for a segment | Check the segment rule: the trait name and value are case sensitive (`region` = `IN`, `tier` = `gold`), and the override on `flash_sale` is set to ON and saved |
 | Footer says "Can't reach the backend" | Backend is not running, or is not on port 8000 |
 | Blank white page | Open the browser console (F12). The app also shows an error screen with the message. Use `http://localhost:5173/`, not a URL with extra path parts |
+| Copilot says "The assistant is busy" | Gemini returned nothing and there is no saved answer for that request. Try again, or run `python warm_cache.py` when Gemini is responsive |
+| Copilot cannot apply | Set `FLAGSMITH_ADMIN_KEY`, `FLAGSMITH_ENV_KEY` and `FLAGSMITH_PROJECT_ID`. The admin key must be an Organisation API key |
 | Port already in use | Stop the old server, or run uvicorn with `--port 8001` and update the `API` constant |
 
 ---

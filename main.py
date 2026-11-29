@@ -219,8 +219,7 @@ def require_admin(authorization: str = Header(default="")):
         raise HTTPException(401, "Sign in required.")
 
 
-@app.get("/api/admin/inspector", dependencies=[Depends(require_admin)])
-def inspector():
+def flag_matrix():
     # A shopper with no traits matches no segment, so this is the plain environment default.
     defaults = {
         f.feature_name: {"enabled": f.enabled, "value": f.value}
@@ -243,3 +242,14 @@ def inspector():
                 "flags": {f.feature_name: {"enabled": f.enabled, "value": f.value} for f in flags},
             })
     return {"defaults": defaults, "columns": columns}
+
+
+@app.get("/api/admin/inspector", dependencies=[Depends(require_admin)])
+def inspector():
+    return flag_matrix()
+
+
+# Track 2: the AI Ops Copilot (Gemini proposes, a person approves, the Admin API applies)
+from copilot import register_copilot  # noqa: E402
+
+register_copilot(app, flag_matrix, require_admin)
