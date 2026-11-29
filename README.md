@@ -572,7 +572,6 @@ Flash-Sale-Flagsmith/
 
 ## Future work
 
-- A/B test with a multivariate flag and a small results panel (conversion per variant).
 - Scheduled flag changes for a true "12:00 local time" launch.
 - Faster propagation with streaming or local evaluation.
 - Test-mode payment gateway integration.
